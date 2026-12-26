@@ -19,6 +19,7 @@ import `in`.hridayan.ashell.core.common.domain.repository.CommandRepository
 import `in`.hridayan.ashell.core.common.domain.repository.SettingsRepository
 import `in`.hridayan.ashell.core.common.domain.repository.TcpIpAdbRepository
 import `in`.hridayan.ashell.core.common.domain.shell.ShellCommandNormalizer
+import `in`.hridayan.ashell.core.common.domain.shell.ShellOutputClassifier
 import `in`.hridayan.ashell.core.common.domain.usecase.ai.ActiveProviderKeyStatus
 import `in`.hridayan.ashell.core.common.settings.SettingsKeys
 import `in`.hridayan.ashell.core.presentation.model.AiAnalysisUiState
@@ -429,14 +430,6 @@ class ShellViewModel @Inject constructor(
             return@with
         }
 
-        if (commandText == "clear") {
-            clearOutput()
-            _states.update {
-                it.copy(commandField = it.commandField.copy(fieldValue = TextFieldValue("")))
-            }
-            return@with
-        }
-
         val outputFlow = MutableStateFlow<List<OutputLine>>(emptyList())
         val newResult = CommandResult(commandText, outputFlow)
 
@@ -450,7 +443,7 @@ class ShellViewModel @Inject constructor(
         }
 
         activeCommandJob = viewModelScope.launch {
-            collectCommandOutput(executor(commandText), outputFlow)
+            collectCommandOutput(executor(commandText), newResult)
             _states.update {
                 it.copy(shellState = ShellState.forInput(it.commandField.fieldValue.text))
             }
@@ -459,20 +452,51 @@ class ShellViewModel @Inject constructor(
 
     private suspend fun collectCommandOutput(
         lines: Flow<OutputLine>,
-        outputFlow: MutableStateFlow<List<OutputLine>>
+        commandResult: CommandResult
     ) {
+        val outputFlow = commandResult.outputFlow
         val outputBuffer = mutableListOf<OutputLine>()
         var lastFlushTime = System.currentTimeMillis()
+        var pendingReattach = false
+
+        fun flushBufferedLines() {
+            if (outputBuffer.isEmpty()) return
+
+            val linesToAdd = outputBuffer.toList()
+            outputBuffer.clear()
+            outputFlow.update { it + linesToAdd }
+
+            if (pendingReattach) {
+                _states.update { state ->
+                    if (state.output.any { it === commandResult }) {
+                        state
+                    } else {
+                        state.copy(output = state.output + commandResult)
+                    }
+                }
+                pendingReattach = false
+            }
+        }
 
         try {
             lines.collect { line ->
-                outputBuffer.add(line)
+                if (ShellOutputClassifier.containsClearSequence(line.text)) {
+                    val remainder = ShellOutputClassifier.textAfterClearSequence(line.text)
+                    outputBuffer.clear()
+                    outputFlow.value = emptyList()
+                    clearOutput()
+                    pendingReattach = true
+                    lastFlushTime = System.currentTimeMillis()
+                    if (remainder.isNotEmpty()) {
+                        outputBuffer.add(OutputLine(remainder, isError = line.isError))
+                    }
+                } else {
+                    outputBuffer.add(line)
+                }
 
                 val now = System.currentTimeMillis()
                 if (now - lastFlushTime >= OUTPUT_FLUSH_INTERVAL_MS || outputBuffer.size >= OUTPUT_FLUSH_BATCH_SIZE) {
-                    val linesToAdd = outputBuffer.toList()
-                    outputBuffer.clear()
-                    outputFlow.update { it + linesToAdd }
+                    flushBufferedLines()
                     lastFlushTime = now
                 }
             }
@@ -482,9 +506,7 @@ class ShellViewModel @Inject constructor(
             outputBuffer.add(commandFailureLine(e))
         }
 
-        if (outputBuffer.isNotEmpty()) {
-            outputFlow.update { it + outputBuffer }
-        }
+        flushBufferedLines()
     }
 
     private fun commandFailureLine(error: Exception): OutputLine = OutputLine(
